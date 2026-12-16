@@ -8,6 +8,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gallery_dl import extractor  # noqa E402
@@ -115,9 +116,13 @@ class TestInstagramCaptions(unittest.TestCase):
                         "dimensions": {"width": 640, "height": 480},
                         "display_url": "https://cdn.example/203.jpg",
                         "edge_media_to_caption": {
-                            "edges": [{"node": {"text": "wrong owner"}}],
+                            "edges": [{"node": {
+                                "text": "wrong owner",
+                                "owner_id": "321",
+                                "user_id": "999",
+                            }}],
                         },
-                        "owner": {"id": "999"},
+                        "owner": {"id": "321"},
                     }},
                     {"node": {
                         "id": "204",
@@ -155,7 +160,8 @@ class TestInstagramCaptions(unittest.TestCase):
                 _rest_image(301, caption={"text": " first 🌤️ "}),
                 _rest_image(302, accessibility_caption="alt only"),
                 _rest_image(303, caption="second item"),
-                _rest_image(304, caption={"text": "viewer text", "user_id": 999}),
+                _rest_image(
+                    304, caption={"text": "viewer text", "user_id": 999}),
                 _rest_image(305, reshared_story_media={
                     "caption": {"text": "reshared post only"},
                 }, story_comment="viewer comment"),
@@ -172,6 +178,44 @@ class TestInstagramCaptions(unittest.TestCase):
         self.assertEqual(files[303]["story_caption"], "second item")
         self.assertNotIn("story_caption", files[304])
         self.assertNotIn("story_caption", files[305])
+
+    def test_split_story_keeps_item_owner_evidence(self):
+        stories = extractor.find(
+            "https://www.instagram.com/stories/fixture/")
+        stories.initialize()
+        owner = {
+            "pk": 321,
+            "username": "fixture",
+            "full_name": "Fixture User",
+        }
+        reel = {
+            "id": "reel:900",
+            "expiring_at": 1700003600,
+            "user": owner,
+            "items": [
+                _rest_image(401, caption={"text": "wrong author"},
+                            user={"pk": 999}),
+                _rest_image(402, caption={"text": "matching author"},
+                            user={"pk": 321}),
+            ],
+        }
+
+        with mock.patch.object(
+                stories.api, "user_id", return_value="321"), \
+                mock.patch.object(
+                    stories.api, "reels_media", return_value=[reel]), \
+                mock.patch.object(
+                    stories, "config",
+                    side_effect=lambda key, default=None:
+                    True if key == "split" else default):
+            split_posts = stories.posts()
+
+        parsed = [stories._parse_post_rest(post) for post in split_posts]
+        self.assertEqual(len(parsed), 2)
+        self.assertNotIn("story_caption", parsed[0]["_files"][0])
+        self.assertEqual(
+            parsed[1]["_files"][0]["story_caption"], "matching author")
+        self.assertEqual(reel["items"][0]["user"]["pk"], 999)
 
 
 if __name__ == "__main__":

@@ -156,7 +156,17 @@ class TestMacChromiumV11(unittest.TestCase):
         with mock.patch.object(
                 cookies, "_decrypt_aes_cbc",
                 side_effect=ValueError("invalid AES block length")):
-            self.assertIsNone(decryptor.decrypt(b"v11synthetic"))
+            self.assertIsNone(decryptor.decrypt(b"v11" + b"x" * 16))
+
+    def test_empty_and_truncated_v11_ciphertexts_are_skipped(self):
+        with mock.patch.object(
+                cookies, "_get_mac_keyring_password",
+                return_value=self.password):
+            decryptor = cookies.MacChromiumCookieDecryptor("Chrome")
+
+        for encrypted_value in (b"v11", b"v11short"):
+            with self.subTest(encrypted_value=encrypted_value):
+                self.assertIsNone(decryptor.decrypt(encrypted_value))
 
 
 class TestCookieUtils(unittest.TestCase):

@@ -47,32 +47,37 @@ def _caption_text(value):
     return cleaned or None
 
 
-def _explicit_owner_id(source):
-    """Return (present, ID) for recognized, explicitly supplied owner data."""
+def _explicit_owner_ids(source):
+    """Return all recognized IDs from explicitly supplied owner data."""
     if not isinstance(source, dict):
-        return False, None
+        return ()
+    owner_ids = []
     for key in ("owner_id", "user_id"):
         if key in source:
-            return True, _canonical_media_id(source[key])
+            owner_ids.append(_canonical_media_id(source[key]))
     for key in ("owner", "user"):
         if key not in source:
             continue
         value = source[key]
         if isinstance(value, dict):
+            found = False
             for id_key in ("pk", "id"):
                 if id_key in value:
-                    return True, _canonical_media_id(value[id_key])
-            return True, None
-        return True, _canonical_media_id(value)
-    return False, None
+                    owner_ids.append(_canonical_media_id(value[id_key]))
+                    found = True
+            if not found:
+                owner_ids.append(None)
+        else:
+            owner_ids.append(_canonical_media_id(value))
+    return owner_ids
 
 
 def _caption_owner_matches(item, caption, owner_id):
     """Reject a caption when its explicit owner differs from the post owner."""
     for source in (item, caption):
-        present, caption_owner_id = _explicit_owner_id(source)
-        if present and (owner_id is None or caption_owner_id != owner_id):
-            return False
+        for caption_owner_id in _explicit_owner_ids(source):
+            if owner_id is None or caption_owner_id != owner_id:
+                return False
     return True
 
 
@@ -121,15 +126,12 @@ def _add_child_captions(files, children, owner_id, id_key):
         if isinstance(file, dict) else None
         for file in files
     ]
-    file_counts = Counter(media_id for media_id in file_ids if media_id is not None)
+    file_counts = Counter(
+        media_id for media_id in file_ids if media_id is not None)
     for file, media_id in zip(files, file_ids):
-        if (
-            isinstance(file, dict)
-            and media_id is not None
-            and file_counts[media_id] == 1
-            and media_id in captions
-        ):
-            file["item_caption"] = captions[media_id]
+        if isinstance(file, dict) and media_id is not None:
+            if file_counts[media_id] == 1 and media_id in captions:
+                file["item_caption"] = captions[media_id]
 
 
 def _story_caption(item, owner_id):
@@ -575,10 +577,11 @@ class InstagramExtractor(Extractor):
 
         data["_files"] = files = []
         if "edge_sidecar_to_children" in post:
+            edges = post["edge_sidecar_to_children"].get("edges", ())
             children = [
-                edge.get("node") for edge in
-                post["edge_sidecar_to_children"].get("edges", ())
-                if isinstance(edge, dict) and isinstance(edge.get("node"), dict)
+                edge["node"] for edge in edges
+                if isinstance(edge, dict) and
+                isinstance(edge.get("node"), dict)
             ]
             for num, node in enumerate(children, 1):
                 dimensions = node["dimensions"]
@@ -926,9 +929,9 @@ class InstagramStoriesExtractor(InstagramExtractor):
             reel = reels[0]
             reels = []
             for item in reel["items"]:
-                item.pop("user", None)
                 copy = reel.copy()
                 copy.update(item)
+                copy["user"] = reel["user"]
                 copy["items"] = (item,)
                 reels.append(copy)
 

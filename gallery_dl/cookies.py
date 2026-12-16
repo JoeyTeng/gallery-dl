@@ -612,6 +612,14 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
         return pbkdf2_sha1(password, salt=salt,
                            iterations=1003, key_length=16)
 
+    def _decrypt_value(self, ciphertext, key):
+        if not ciphertext or len(ciphertext) % aes.BLOCK_SIZE_BYTES:
+            return None
+        try:
+            return _decrypt_aes_cbc(ciphertext, key, self._offset)
+        except (IndexError, ValueError, struct.error):
+            return None
+
     @property
     def cookie_counts(self):
         return self._cookie_counts
@@ -625,18 +633,14 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
             if self._v10_key is None:
                 _log_warning("Unable to decrypt v10 cookies: no key found")
                 return None
-            return _decrypt_aes_cbc(ciphertext, self._v10_key, self._offset)
+            return self._decrypt_value(ciphertext, self._v10_key)
 
         elif version == b"v11":
             self._cookie_counts["v11"] += 1
             if self._v11_key is None:
                 _log_warning("Unable to decrypt v11 cookies: no key found")
                 return None
-            try:
-                return _decrypt_aes_cbc(
-                    ciphertext, self._v11_key, self._offset)
-            except ValueError:
-                return None
+            return self._decrypt_value(ciphertext, self._v11_key)
 
         else:
             self._cookie_counts["other"] += 1
