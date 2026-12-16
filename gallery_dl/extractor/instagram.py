@@ -447,10 +447,9 @@ class InstagramExtractor(Extractor):
 
         caption_owner_id = _canonical_media_id(
             owner.get("pk") or owner.get("id"))
-        if "items" not in post:
-            if (avatar := owner.get("profile_pic_url")) and \
-                    isinstance(avatar, str):
-                data["owner_avatar_url"] = avatar
+        if (avatar := owner.get("profile_pic_url")) and \
+                isinstance(avatar, str):
+            data["owner_avatar_url"] = avatar
         data["owner_id"] = owner.get("pk") or owner.get("id")
         data["username"] = owner.get("username")
         data["fullname"] = owner.get("full_name")

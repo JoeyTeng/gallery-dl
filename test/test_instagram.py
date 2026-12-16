@@ -200,6 +200,48 @@ class TestInstagramCaptions(unittest.TestCase):
         self.assertNotIn("story_caption", files["304"])
         self.assertNotIn("story_caption", files["305"])
 
+    def test_story_items_preserve_reel_owner_avatar(self):
+        stories = extractor.find(
+            "https://www.instagram.com/stories/fixture/")
+        stories.initialize()
+        stories._user = {
+            "pk": 321,
+            "username": "fixture",
+            "full_name": "Fixture User",
+        }
+        reel = {
+            "id": "900",
+            "seen": 1700000000,
+            "user": {
+                "pk": 321,
+                "username": "fixture",
+                "full_name": "Fixture User",
+                "profile_pic_url": "https://cdn.example/reel-avatar.jpg",
+            },
+            "items": [
+                _rest_image(
+                    601, caption={"text": "story caption"},
+                    user={"pk": 321}),
+            ],
+        }
+
+        with mock.patch.object(stories, "login"), \
+                mock.patch.object(stories, "posts", return_value=(reel,)):
+            messages = list(stories.items())
+
+        url_messages = [
+            message for message in messages
+            if message[0] == instagram.Message.Url
+        ]
+        self.assertEqual(len(url_messages), 1)
+        _, url, metadata = url_messages[0]
+        self.assertEqual(url, "https://cdn.example/601.jpg")
+        self.assertNotIn("profile_pic_url", metadata["user"])
+        self.assertEqual(
+            metadata["owner_avatar_url"],
+            "https://cdn.example/reel-avatar.jpg")
+        self.assertEqual(metadata["story_caption"], "story caption")
+
     def test_story_media_id_tuple_adds_cover_first(self):
         stories = extractor.find(
             "https://www.instagram.com/s/aGlnaGxpZ2h0OjMyMQ=="
