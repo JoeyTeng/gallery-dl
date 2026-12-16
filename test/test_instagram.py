@@ -287,6 +287,8 @@ class TestInstagramCaptions(unittest.TestCase):
         }
 
         with mock.patch.object(stories, "login"), \
+                mock.patch.object(
+                    stories.api, "story_author_comments", return_value=None), \
                 mock.patch.object(stories, "posts", return_value=(reel,)):
             messages = list(stories.items())
 
@@ -433,6 +435,9 @@ class TestInstagramCaptions(unittest.TestCase):
                 _owner_comment("701_321", " \nowner comment 🐕\x00 "),
                 _owner_comment("701", "later owner comment"),
             ]},
+            "702": {"comments": [
+                _owner_comment("702", "comment beside native caption"),
+            ]},
             "703": {"comments": [
                 _owner_comment("701", "must not leak from another Story"),
                 _owner_comment("703", "other user", user={"pk": 999}),
@@ -441,6 +446,8 @@ class TestInstagramCaptions(unittest.TestCase):
             "704": {"comments": [
                 _owner_comment("704", "viewer comment",
                                is_created_by_media_owner=False),
+                _owner_comment("704", " \x00 \n "),
+                _owner_comment("704", chr(0xD800)),
             ]},
             "705": {"comments": [
                 _owner_comment("705", "must not be fetched for other owner"),
@@ -469,36 +476,96 @@ class TestInstagramCaptions(unittest.TestCase):
             inline = next(stream)
             self.assertEqual(inline[0], instagram.Message.Url)
             self.assertEqual(
-                [call[0].rsplit("/", 3)[-3] for call in calls], ["701"])
+                [call[0].rsplit("/", 3)[-3] for call in calls],
+                ["701", "702"])
 
             mismatched = next(stream)
             self.assertEqual(mismatched[0], instagram.Message.Url)
             self.assertEqual(
                 [call[0].rsplit("/", 3)[-3] for call in calls],
-                ["701", "703"])
+                ["701", "702", "703"])
 
             unverified = next(stream)
             self.assertEqual(unverified[0], instagram.Message.Url)
             self.assertEqual(
                 [call[0].rsplit("/", 3)[-3] for call in calls],
-                ["701", "703", "704"])
+                ["701", "702", "703", "704"])
 
             mismatched_item_owner = next(stream)
             self.assertEqual(mismatched_item_owner[0], instagram.Message.Url)
             self.assertEqual(
                 [call[0].rsplit("/", 3)[-3] for call in calls],
-                ["701", "703", "704"])
+                ["701", "702", "703", "704"])
             with self.assertRaises(StopIteration):
                 next(stream)
 
         self.assertEqual(first[2]["story_caption"], "owner comment 🐕")
+        self.assertEqual(
+            first[2]["story_author_comments"],
+            ["owner comment 🐕", "later owner comment"])
         self.assertEqual(inline[2]["story_caption"], "inline caption 🌙")
+        self.assertEqual(
+            inline[2]["story_author_comments"],
+            ["comment beside native caption"])
         self.assertEqual(mismatched[2]["story_caption"],
                          "Story 703 owner comment")
+        self.assertEqual(
+            mismatched[2]["story_author_comments"],
+            ["Story 703 owner comment"])
         self.assertNotIn("story_caption", unverified[2])
+        self.assertNotIn("story_author_comments", unverified[2])
         self.assertNotIn("story_caption", mismatched_item_owner[2])
+        self.assertNotIn("story_author_comments", mismatched_item_owner[2])
         self.assertNotIn("_story_comment_owner_match",
                          mismatched_item_owner[2])
+
+    def test_story_comment_archive_failure_preserves_caption_fallback(self):
+        stories = extractor.find(
+            "https://www.instagram.com/stories/fixture/")
+        stories.initialize()
+        owner = _story_owner()
+        reel = _story_reel([
+            _rest_image(
+                "751", user={"pk": 321},
+                caption={"text": "native caption", "user_id": 321}),
+            _rest_image(
+                "752", user={"pk": 321},
+                caption={"text": "next native caption", "user_id": 321}),
+            _rest_image("753", user={"pk": 321}),
+        ], owner)
+        comment_patcher, calls = _mock_story_comments(stories, {
+            "751": {"status": 503},
+            "752": {"comments": [
+                _owner_comment("752", "skip subsequent archive-only lookup"),
+            ]},
+            "753": {"comments": [
+                _owner_comment("753", "caption fallback from owner comment"),
+            ]},
+        })
+
+        with mock.patch.object(stories, "login"), \
+                mock.patch.object(
+                    stories.api, "user", return_value=owner), \
+                mock.patch.object(
+                    stories.api, "reels_media", return_value=(reel,)), \
+                comment_patcher:
+            messages = list(stories.items())
+
+        files = [message[2] for message in messages
+                 if message[0] == instagram.Message.Url]
+        self.assertEqual(len(files), 3)
+        self.assertEqual(files[0]["story_caption"], "native caption")
+        self.assertNotIn("story_author_comments", files[0])
+        self.assertEqual(files[1]["story_caption"], "next native caption")
+        self.assertNotIn("story_author_comments", files[1])
+        self.assertEqual(
+            files[2]["story_author_comments"],
+            ["caption fallback from owner comment"])
+        self.assertEqual(files[2]["story_caption"],
+                         "caption fallback from owner comment")
+        self.assertFalse(stories._story_comments_disabled)
+        self.assertEqual([call[0] for call in calls],
+                         ["/v1/media/751/comments/", "/v1/media/753/comments/"])
 
     def test_selected_single_story_fetches_only_its_comment(self):
         stories = extractor.find(
@@ -532,6 +599,9 @@ class TestInstagramCaptions(unittest.TestCase):
             self.assertEqual(message[2]["media_id"], "812")
             self.assertEqual(message[2]["story_caption"],
                              "selected Story owner comment")
+            self.assertEqual(
+                message[2]["story_author_comments"],
+                ["selected Story owner comment"])
             with self.assertRaises(StopIteration):
                 next(stream)
 
@@ -580,6 +650,8 @@ class TestInstagramCaptions(unittest.TestCase):
             ["821", "822", "823"])
         self.assertTrue(all("story_caption" not in message[2]
                             for message in urls))
+        self.assertTrue(all("story_author_comments" not in message[2]
+                            for message in urls))
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0][0].endswith("/v1/media/821/comments/"))
 
@@ -627,6 +699,56 @@ class TestInstagramCaptions(unittest.TestCase):
         self.assertEqual(
             [message[2]["story_caption"] for message in urls],
             ["one caption for both variants"] * 2)
+        self.assertEqual(
+            [message[2]["story_author_comments"] for message in urls],
+            [["one caption for both variants"]] * 2)
+
+    def test_story_author_comments_are_bounded(self):
+        stories = extractor.find(
+            "https://www.instagram.com/stories/fixture/")
+        stories.initialize()
+        owner = _story_owner()
+        reel = _story_reel([
+            _rest_image("841", user={"pk": 321}),
+            _rest_image("842", user={"pk": 321}),
+        ], owner)
+        count_comments = [
+            _owner_comment("841", f"c{index:03d}")
+            for index in range(105)
+        ]
+        large_text = "🌙" * (4 * 1024)
+        byte_comments = [
+            _owner_comment("842", large_text),
+            _owner_comment("842", large_text),
+            _owner_comment("842", "overflow"),
+        ]
+        comment_patcher, calls = _mock_story_comments(stories, {
+            "841": {"comments": count_comments},
+            "842": {"comments": byte_comments},
+        })
+
+        with mock.patch.object(stories, "login"), \
+                mock.patch.object(
+                    stories.api, "user", return_value=owner), \
+                mock.patch.object(
+                    stories.api, "reels_media", return_value=(reel,)), \
+                comment_patcher:
+            messages = list(stories.items())
+
+        files = [message[2] for message in messages
+                 if message[0] == instagram.Message.Url]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            files[0]["story_author_comments"],
+            [f"c{index:03d}" for index in range(100)])
+        self.assertEqual(files[0]["story_caption"], "c000")
+        self.assertLessEqual(len(files[0]["story_author_comments"]), 100)
+        self.assertEqual(
+            files[1]["story_author_comments"], [large_text, large_text])
+        self.assertEqual(
+            sum(len(text.encode("utf-8"))
+                for text in files[1]["story_author_comments"]),
+            32 * 1024)
 
 
 if __name__ == "__main__":

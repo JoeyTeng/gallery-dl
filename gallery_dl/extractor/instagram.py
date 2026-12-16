@@ -19,6 +19,8 @@ USER_PATTERN = BASE_PATTERN + r"/(?!(?:p|tv|reel|explore|stories)/)([^/?#]+)"
 
 
 _CAPTION_MAX_BYTES = 32 * 1024
+_STORY_AUTHOR_COMMENTS_MAX_COUNT = 100
+_STORY_AUTHOR_COMMENTS_MAX_BYTES = 32 * 1024
 
 
 def _canonical_media_id(value):
@@ -202,6 +204,7 @@ class InstagramExtractor(Extractor):
         self._user = None
         self._story_comment_attempts = set()
         self._story_comments_disabled = False
+        self._story_comment_archive_disabled = False
 
         self.cookies.set(
             "csrftoken", self.csrf_token, domain=self.cookies_domain)
@@ -224,12 +227,14 @@ class InstagramExtractor(Extractor):
             1 if wi in {"all", "both"} else
             0)
 
-    def _story_caption_fallback(self, file):
+    def _add_story_author_comments(self, file):
         if file.get("type") not in {"story", "highlight"}:
             return
         owner_matches = file.pop("_story_comment_owner_match", False)
+        archive_only = bool(file.get("story_caption"))
         if (not owner_matches or file.get("audio_url") or
-                file.get("story_caption") or self._story_comments_disabled):
+                self._story_comments_disabled or
+                (archive_only and self._story_comment_archive_disabled)):
             return
 
         media_id = _canonical_media_id(file.get("media_id"))
@@ -244,8 +249,17 @@ class InstagramExtractor(Extractor):
             return
         self._story_comment_attempts.add(media_id)
 
-        if caption := self.api.story_author_comment(media_id, owner_id):
-            file["story_caption"] = caption
+        if comments := self.api.story_author_comments(
+                media_id, owner_id, archive_only=archive_only):
+            file["story_author_comments"] = comments
+            if not file.get("story_caption"):
+                file["story_caption"] = comments[0]
+
+    def _stop_story_comment_lookups(self, archive_only):
+        if archive_only:
+            self._story_comment_archive_disabled = True
+        else:
+            self._story_comments_disabled = True
 
     def items(self):
         self.login()
@@ -324,11 +338,11 @@ class InstagramExtractor(Extractor):
                             file["_fallback"] = (url,)
                             file["_ytdl_manifest"] = "dash"
                             url = f"ytdl:{post['post_url']}{file['num']}.mp4"
-                        self._story_caption_fallback(file)
+                        self._add_story_author_comments(file)
                         yield Message.Url, url, file
                     if previews_video:
                         if not videos:
-                            self._story_caption_fallback(file)
+                            self._add_story_author_comments(file)
                         file["media_id"] = f"{file['media_id']}p"
                     else:
                         continue
@@ -337,7 +351,7 @@ class InstagramExtractor(Extractor):
                 text.nameext_from_url(url, file)
                 if file["extension"] == "webp" and "stp=dst-jpg" in url:
                     file["extension"] = "jpg"
-                self._story_caption_fallback(file)
+                self._add_story_author_comments(file)
                 yield Message.Url, url, file
 
     def metadata(self):
@@ -1136,8 +1150,8 @@ class InstagramAPI():
             "PolarisStoriesV3ReelPageGalleryQuery", variables,
             "xdt_api__v1__feed__reels_media__connection")
 
-    def story_author_comment(self, media_id, owner_id):
-        """Return the first validated owner comment on one Story item."""
+    def story_author_comments(self, media_id, owner_id, archive_only=False):
+        """Return bounded, validated owner comments from one Story page."""
         media_id = _canonical_media_id(media_id)
         owner_id = _canonical_media_id(owner_id)
         if media_id is None or owner_id is None:
@@ -1155,13 +1169,15 @@ class InstagramAPI():
         except self.exc.ControlException:
             raise
         except Exception:
-            self.extractor._story_comments_disabled = True
+            self.extractor._stop_story_comment_lookups(archive_only)
             return None
 
         status = getattr(response, "status_code", 900)
-        if (status == 900 or status in {401, 403, 429} or
-                status >= 500 or 300 <= status < 400):
+        if status in {401, 403, 429} or 300 <= status < 400:
             self.extractor._story_comments_disabled = True
+            return None
+        if status >= 500:
+            self.extractor._stop_story_comment_lookups(archive_only)
             return None
         if status != 200:
             return None
@@ -1169,21 +1185,17 @@ class InstagramAPI():
         try:
             data = util.json_loads(response.text)
         except Exception:
-            self.extractor._story_comments_disabled = True
+            data = None
+
+        comments = data.get("comments") if isinstance(data, dict) else None
+        if (not isinstance(data, dict) or
+                data.get("status") not in (None, "ok") or
+                not isinstance(comments, list)):
+            self.extractor._stop_story_comment_lookups(archive_only)
             return None
 
-        if not isinstance(data, dict):
-            self.extractor._story_comments_disabled = True
-            return None
-        if data.get("status") not in (None, "ok"):
-            self.extractor._story_comments_disabled = True
-            return None
-
-        comments = data.get("comments")
-        if not isinstance(comments, list):
-            self.extractor._story_comments_disabled = True
-            return None
-
+        author_comments = []
+        total_bytes = 0
         for comment in comments:
             if not isinstance(comment, dict):
                 continue
@@ -1206,9 +1218,17 @@ class InstagramAPI():
                     comment["content_type"] != "comment"):
                 continue
 
-            if caption := _caption_text(comment.get("text")):
-                return caption
-        return None
+            if text := _caption_text(comment.get("text")):
+                text_bytes = len(text.encode("utf-8"))
+                if total_bytes + text_bytes > \
+                        _STORY_AUTHOR_COMMENTS_MAX_BYTES:
+                    break
+                author_comments.append(text)
+                total_bytes += text_bytes
+                if len(author_comments) >= \
+                        _STORY_AUTHOR_COMMENTS_MAX_COUNT:
+                    break
+        return author_comments or None
 
     def reels_tray(self):
         variables = {
