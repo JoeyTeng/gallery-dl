@@ -11,11 +11,141 @@
 
 from .common import Extractor, Message, Dispatch
 from .. import text, util
+from collections import Counter
 import itertools
 import binascii
 
 BASE_PATTERN = r"(?:https?://)?(?:www\.)?instagram\.com"
 USER_PATTERN = BASE_PATTERN + r"/(?!(?:p|tv|reel|explore|stories)/)([^/?#]+)"
+_CAPTION_MAX_BYTES = 32 * 1024
+
+
+def _canonical_media_id(value):
+    """Return a canonical decimal media ID, or None for malformed values."""
+    if type(value) is int:
+        return str(value) if value >= 0 else None
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None
+    if any(character < "0" or character > "9" for character in value):
+        return None
+    return str(int(value))
+
+
+def _caption_text(value):
+    """Normalize provider caption text within the preview renderer's bound."""
+    if not isinstance(value, str):
+        return None
+    try:
+        if len(value.encode("utf-8", errors="strict")) > _CAPTION_MAX_BYTES:
+            return None
+    except UnicodeEncodeError:
+        return None
+    cleaned = "".join(
+        character for character in value
+        if character in "\n\r\t" or ord(character) >= 0x20
+    ).strip()
+    return cleaned or None
+
+
+def _explicit_owner_id(source):
+    """Return (present, ID) for recognized, explicitly supplied owner data."""
+    if not isinstance(source, dict):
+        return False, None
+    for key in ("owner_id", "user_id"):
+        if key in source:
+            return True, _canonical_media_id(source[key])
+    for key in ("owner", "user"):
+        if key not in source:
+            continue
+        value = source[key]
+        if isinstance(value, dict):
+            for id_key in ("pk", "id"):
+                if id_key in value:
+                    return True, _canonical_media_id(value[id_key])
+            return True, None
+        return True, _canonical_media_id(value)
+    return False, None
+
+
+def _caption_owner_matches(item, caption, owner_id):
+    """Reject a caption when its explicit owner differs from the post owner."""
+    for source in (item, caption):
+        present, caption_owner_id = _explicit_owner_id(source)
+        if present and (owner_id is None or caption_owner_id != owner_id):
+            return False
+    return True
+
+
+def _child_caption(item):
+    """Read only explicit child caption fields, never accessibility text."""
+    caption = item.get("caption")
+    if isinstance(caption, str):
+        return _caption_text(caption), None
+    if isinstance(caption, dict):
+        return _caption_text(caption.get("text")), caption
+
+    edge = item.get("edge_media_to_caption")
+    if isinstance(edge, dict):
+        edges = edge.get("edges")
+        if isinstance(edges, (list, tuple)) and len(edges) == 1:
+            node = edges[0].get("node") if isinstance(edges[0], dict) else None
+            if isinstance(node, dict):
+                return _caption_text(node.get("text")), node
+    return None, None
+
+
+def _add_child_captions(files, children, owner_id, id_key):
+    """Attach captions only where source and parsed media IDs are unique."""
+    if not isinstance(children, (list, tuple)) or not isinstance(files, list):
+        return
+
+    counts = Counter()
+    captions = {}
+    for item in children:
+        if not isinstance(item, dict):
+            continue
+        media_id = _canonical_media_id(item.get(id_key))
+        if media_id is None:
+            continue
+        counts[media_id] += 1
+        caption, caption_owner = _child_caption(item)
+        if caption and _caption_owner_matches(item, caption_owner, owner_id):
+            captions[media_id] = caption
+
+    captions = {
+        media_id: caption for media_id, caption in captions.items()
+        if counts[media_id] == 1
+    }
+    file_ids = [
+        _canonical_media_id(file.get("media_id"))
+        if isinstance(file, dict) else None
+        for file in files
+    ]
+    file_counts = Counter(media_id for media_id in file_ids if media_id is not None)
+    for file, media_id in zip(files, file_ids):
+        if (
+            isinstance(file, dict)
+            and media_id is not None
+            and file_counts[media_id] == 1
+            and media_id in captions
+        ):
+            file["item_caption"] = captions[media_id]
+
+
+def _story_caption(item, owner_id):
+    """Read this Story item's structured caption, without nearby post text."""
+    caption = item.get("caption")
+    if isinstance(caption, dict):
+        value = _caption_text(caption.get("text"))
+        caption_owner = caption
+    elif isinstance(caption, str):
+        value = _caption_text(caption)
+        caption_owner = None
+    else:
+        return None
+    if value and _caption_owner_matches(item, caption_owner, owner_id):
+        return value
+    return None
 
 
 class InstagramExtractor(Extractor):
@@ -253,6 +383,10 @@ class InstagramExtractor(Extractor):
                 items = (post,)
 
         owner = post["user"]
+        if "items" not in post:
+            if (avatar := owner.get("profile_pic_url")) and \
+                    isinstance(avatar, str):
+                data["owner_avatar_url"] = avatar
         data["owner_id"] = owner["pk"]
         data["username"] = owner.get("username")
         data["fullname"] = owner.get("full_name")
@@ -331,6 +465,11 @@ class InstagramExtractor(Extractor):
                 "height_original": height_orig,
             }
 
+            if data.get("type") in {"story", "highlight"}:
+                if caption := _story_caption(
+                        item, _canonical_media_id(owner.get("pk"))):
+                    media["story_caption"] = caption
+
             if manifest is not None:
                 media["_ytdl_manifest_data"] = manifest
             if "owner" in item:
@@ -354,6 +493,11 @@ class InstagramExtractor(Extractor):
                         files.append(audio)
                 except Exception as exc:
                     self.log.traceback(exc)
+
+        if "items" not in post and "carousel_media" in post:
+            _add_child_captions(
+                files, post["carousel_media"],
+                _canonical_media_id(owner.get("pk")), "pk")
 
         if metadata := post.get("music_metadata"):
             try:
@@ -408,6 +552,9 @@ class InstagramExtractor(Extractor):
                 for edge in post["edge_media_to_caption"]["edges"]
             )),
         }
+        if (avatar := owner.get("profile_pic_url")) and \
+                isinstance(avatar, str):
+            data["owner_avatar_url"] = avatar
         data["date"] = data["post_date"]
 
         if tags := self._find_tags(data["description"]):
@@ -428,9 +575,12 @@ class InstagramExtractor(Extractor):
 
         data["_files"] = files = []
         if "edge_sidecar_to_children" in post:
-            for num, edge in enumerate(
-                    post["edge_sidecar_to_children"]["edges"], 1):
-                node = edge["node"]
+            children = [
+                edge.get("node") for edge in
+                post["edge_sidecar_to_children"].get("edges", ())
+                if isinstance(edge, dict) and isinstance(edge.get("node"), dict)
+            ]
+            for num, node in enumerate(children, 1):
                 dimensions = node["dimensions"]
                 media = {
                     "num": num,
@@ -447,6 +597,8 @@ class InstagramExtractor(Extractor):
                 }
                 self._extract_tagged_users(node, media)
                 files.append(media)
+            _add_child_captions(
+                files, children, _canonical_media_id(owner.get("id")), "id")
         else:
             dimensions = post["dimensions"]
             media = {

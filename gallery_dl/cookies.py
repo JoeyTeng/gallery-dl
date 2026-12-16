@@ -521,10 +521,11 @@ class ChromiumCookieDecryptor:
               activate desktop environment [2]
 
         Mac:
-        - cookies are either v10 or not v10
+        - cookies are v10, v11, or older plaintext
             - v10: AES-CBC encrypted with an OS protected key (keyring)
-              and more key derivation iterations than linux
-            - not v10: "old data" stored as plaintext
+            - v11: AES-CBC encrypted with an OS protected key (keyring)
+            - both use more key derivation iterations than linux
+            - other: "old data" stored as plaintext
 
         Windows:
         - cookies are either v10 or not v10
@@ -597,14 +598,18 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
     def __init__(self, browser_keyring_name, meta_version=0):
         password = _get_mac_keyring_password(browser_keyring_name)
         self._v10_key = None if password is None else self.derive_key(password)
-        self._cookie_counts = {"v10": 0, "other": 0}
+        self._v11_key = (
+            None if password is None else
+            self.derive_key(password, salt=b"pepper")
+        )
+        self._cookie_counts = {"v10": 0, "v11": 0, "other": 0}
         self._offset = (32 if meta_version >= 24 else 0)
 
-    def derive_key(self, password):
+    def derive_key(self, password, salt=b"saltysalt"):
         # values from
         # https://chromium.googlesource.com/chromium/src/+/refs/heads
         # /main/components/os_crypt/os_crypt_mac.mm
-        return pbkdf2_sha1(password, salt=b"saltysalt",
+        return pbkdf2_sha1(password, salt=salt,
                            iterations=1003, key_length=16)
 
     @property
@@ -621,6 +626,17 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
                 _log_warning("Unable to decrypt v10 cookies: no key found")
                 return None
             return _decrypt_aes_cbc(ciphertext, self._v10_key, self._offset)
+
+        elif version == b"v11":
+            self._cookie_counts["v11"] += 1
+            if self._v11_key is None:
+                _log_warning("Unable to decrypt v11 cookies: no key found")
+                return None
+            try:
+                return _decrypt_aes_cbc(
+                    ciphertext, self._v11_key, self._offset)
+            except ValueError:
+                return None
 
         else:
             self._cookie_counts["other"] += 1

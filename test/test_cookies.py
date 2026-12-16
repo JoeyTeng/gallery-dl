@@ -19,7 +19,7 @@ import tempfile
 from os.path import join
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gallery_dl import config, extractor  # noqa E402
+from gallery_dl import aes, config, cookies, extractor  # noqa E402
 
 
 class TestCookiejar(unittest.TestCase):
@@ -117,6 +117,46 @@ class TestCookieLogin(unittest.TestCase):
             with mock.patch.object(extr, "_login_impl") as mock_login:
                 extr.login()
                 mock_login.assert_not_called()
+
+
+class TestMacChromiumV11(unittest.TestCase):
+
+    password = b"synthetic-test-key"
+
+    def _encrypted_cookie(self, value):
+        key = cookies.pbkdf2_sha1(
+            self.password, salt=b"pepper", iterations=1003, key_length=16)
+        plaintext = b"x" * 32 + value.encode("utf-8")
+        padding = 16 - len(plaintext) % 16
+        plaintext += bytes((padding,)) * padding
+        encrypted = aes.aes_cbc_encrypt(
+            list(plaintext), list(key), list(b" " * 16))
+        return b"v11" + bytes(encrypted)
+
+    def test_v11_cookie_uses_synthetic_keyring_secret_and_offset(self):
+        with mock.patch.object(
+                cookies, "_get_mac_keyring_password",
+                return_value=self.password) as get_password:
+            decryptor = cookies.MacChromiumCookieDecryptor(
+                "Chrome", meta_version=24)
+
+        get_password.assert_called_once_with("Chrome")
+        self.assertEqual(
+            decryptor.decrypt(self._encrypted_cookie("synthetic-session")),
+            "synthetic-session")
+        self.assertEqual(decryptor.cookie_counts, {
+            "v10": 0, "v11": 1, "other": 0,
+        })
+
+    def test_malformed_v11_block_is_skipped(self):
+        with mock.patch.object(
+                cookies, "_get_mac_keyring_password",
+                return_value=self.password):
+            decryptor = cookies.MacChromiumCookieDecryptor("Chrome")
+        with mock.patch.object(
+                cookies, "_decrypt_aes_cbc",
+                side_effect=ValueError("invalid AES block length")):
+            self.assertIsNone(decryptor.decrypt(b"v11synthetic"))
 
 
 class TestCookieUtils(unittest.TestCase):

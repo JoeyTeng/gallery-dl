@@ -124,7 +124,8 @@ class UpdateJob(DownloadJob):
 
         if tag[0] == "v":
             kwdict["tag_name"] = tag = tag[1:]
-            ver, _, dev = version.__version__.partition("-")
+            ver = version.__version__.partition("+")[0]
+            ver, _, dev = ver.partition("-")
 
             version_local = [int(v) for v in ver.split(".")]
             version_remote = [int(v) for v in tag.split(".")]
