@@ -151,6 +151,19 @@ def _story_caption(item, owner_id):
     return None
 
 
+def _story_comment_media_matches(value, media_id, owner_id):
+    """Match a comment to its Story media ID, allowing its owner suffix."""
+    if _canonical_media_id(value) == media_id:
+        return True
+    if not isinstance(value, str) or value.count("_") != 1:
+        return False
+    comment_media_id, _, comment_owner_id = value.partition("_")
+    return (
+        _canonical_media_id(comment_media_id) == media_id and
+        _canonical_media_id(comment_owner_id) == owner_id
+    )
+
+
 QUERIES = {
     "PolarisProfilePostsTabContentQuery_connection" : "28544666141895803",
     "PolarisProfileReelsTabContentQuery_connection" : "29285972954340351",
@@ -187,6 +200,8 @@ class InstagramExtractor(Extractor):
         self._logged_in = True
         self._cursor = None
         self._user = None
+        self._story_comment_attempts = set()
+        self._story_comments_disabled = False
 
         self.cookies.set(
             "csrftoken", self.csrf_token, domain=self.cookies_domain)
@@ -208,6 +223,29 @@ class InstagramExtractor(Extractor):
             9 if not (wi := self.config("warn-images", True)) else
             1 if wi in {"all", "both"} else
             0)
+
+    def _story_caption_fallback(self, file):
+        if file.get("type") not in {"story", "highlight"}:
+            return
+        owner_matches = file.pop("_story_comment_owner_match", False)
+        if (not owner_matches or file.get("audio_url") or
+                file.get("story_caption") or self._story_comments_disabled):
+            return
+
+        media_id = _canonical_media_id(file.get("media_id"))
+        owner_id = _canonical_media_id(file.get("owner_id"))
+        if media_id is None or owner_id is None:
+            return
+        if "owner" in file and not _caption_owner_matches(
+                {"owner": file["owner"]}, None, owner_id):
+            return
+
+        if media_id in self._story_comment_attempts:
+            return
+        self._story_comment_attempts.add(media_id)
+
+        if caption := self.api.story_author_comment(media_id, owner_id):
+            file["story_caption"] = caption
 
     def items(self):
         self.login()
@@ -286,8 +324,11 @@ class InstagramExtractor(Extractor):
                             file["_fallback"] = (url,)
                             file["_ytdl_manifest"] = "dash"
                             url = f"ytdl:{post['post_url']}{file['num']}.mp4"
+                        self._story_caption_fallback(file)
                         yield Message.Url, url, file
                     if previews_video:
+                        if not videos:
+                            self._story_caption_fallback(file)
                         file["media_id"] = f"{file['media_id']}p"
                     else:
                         continue
@@ -296,6 +337,7 @@ class InstagramExtractor(Extractor):
                 text.nameext_from_url(url, file)
                 if file["extension"] == "webp" and "stp=dst-jpg" in url:
                     file["extension"] = "jpg"
+                self._story_caption_fallback(file)
                 yield Message.Url, url, file
 
     def metadata(self):
@@ -526,6 +568,8 @@ class InstagramExtractor(Extractor):
             }
 
             if data.get("type") in {"story", "highlight"}:
+                media["_story_comment_owner_match"] = \
+                    _caption_owner_matches(item, None, caption_owner_id)
                 if caption := _story_caption(item, caption_owner_id):
                     media["story_caption"] = caption
 
@@ -1092,6 +1136,80 @@ class InstagramAPI():
             "PolarisStoriesV3ReelPageGalleryQuery", variables,
             "xdt_api__v1__feed__reels_media__connection")
 
+    def story_author_comment(self, media_id, owner_id):
+        """Return the first validated owner comment on one Story item."""
+        media_id = _canonical_media_id(media_id)
+        owner_id = _canonical_media_id(owner_id)
+        if media_id is None or owner_id is None:
+            return None
+
+        try:
+            response = self._call_response(
+                f"/v1/media/{media_id}/comments/",
+                fatal=...,
+                retries=0,
+                retry_codes=(),
+                timeout=5,
+                allow_redirects=False,
+            )
+        except self.exc.ControlException:
+            raise
+        except Exception:
+            self.extractor._story_comments_disabled = True
+            return None
+
+        status = getattr(response, "status_code", 900)
+        if (status == 900 or status in {401, 403, 429} or
+                status >= 500 or 300 <= status < 400):
+            self.extractor._story_comments_disabled = True
+            return None
+        if status != 200:
+            return None
+
+        try:
+            data = util.json_loads(response.text)
+        except Exception:
+            self.extractor._story_comments_disabled = True
+            return None
+
+        if not isinstance(data, dict):
+            self.extractor._story_comments_disabled = True
+            return None
+        if data.get("status") not in (None, "ok"):
+            self.extractor._story_comments_disabled = True
+            return None
+
+        comments = data.get("comments")
+        if not isinstance(comments, list):
+            self.extractor._story_comments_disabled = True
+            return None
+
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            if comment.get("is_created_by_media_owner") is not True:
+                continue
+            user = comment.get("user")
+            if not isinstance(user, dict) or \
+                    _canonical_media_id(user.get("pk")) != owner_id:
+                continue
+            if "media_id" not in comment or not _story_comment_media_matches(
+                    comment["media_id"], media_id, owner_id):
+                continue
+
+            parent_id = comment.get("parent_comment_id")
+            if (parent_id is not None and parent_id != "" and
+                    not (type(parent_id) is int and parent_id == 0) and
+                    parent_id != "0"):
+                continue
+            if ("content_type" in comment and
+                    comment["content_type"] != "comment"):
+                continue
+
+            if caption := _caption_text(comment.get("text")):
+                return caption
+        return None
+
     def reels_tray(self):
         variables = {
             "data": {
@@ -1429,6 +1547,12 @@ class InstagramAPI():
         raise self.exc.AbortExtraction(msg)
 
     def _call(self, endpoint, **kwargs):
+        return self._call_request(endpoint, json=True, **kwargs)
+
+    def _call_response(self, endpoint, **kwargs):
+        return self._call_request(endpoint, json=False, **kwargs)
+
+    def _call_request(self, endpoint, json, **kwargs):
         extr = self.extractor
 
         if endpoint[0] == "/":
@@ -1443,8 +1567,14 @@ class InstagramAPI():
             "X-IG-WWW-Claim"  : extr.www_claim,
             "X-IG-Max-Touch-Points": "0",
             "X-Requested-With": "XMLHttpRequest",
+            "Referer"         : extr.root + "/",
+            "Origin"          : extr.root,
+            "Sec-Fetch-Dest"  : "empty",
+            "Sec-Fetch-Mode"  : "cors",
+            "Sec-Fetch-Site"  : "same-site",
         }
-        return extr.request_json(url, **kwargs)
+        request = extr.request_json if json else extr.request
+        return request(url, **kwargs)
 
     def _call_graphql(self, opname, variables, **kwargs):
         extr = self.extractor
